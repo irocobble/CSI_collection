@@ -215,6 +215,20 @@ A custom dataset was collected using the four ESP32-S3 units in real indoor envi
 * **Flutter Mobile App:** Cross-platform mobile application mirroring the dashboard.
 * **Supabase Cloud Logging:** Every inference result and image is asynchronously inserted into a Supabase Postgres table and storage bucket.
 
+### Mobile app
+
+The Flutter app lives in its own repository: **[xeyynon/CSI-Sense](https://github.com/xeyynon/CSI-Sense)**.
+
+How it connects to this pipeline:
+
+```text
+ESP32 (one1.c) → import.py → model server (/predict/*) ← app polls /latest/presence and /latest/activity
+```
+
+1. Run the model server ([CoderSam14/ECS-2](https://github.com/CoderSam14/ECS-2), `api.py`) and `Program_Files/import.py` (set `PRESENCE_API_URL` / `ACTIVITY_API_URL` to the server's `/predict/presence` and `/predict/activity`).
+2. In the app's **Settings**, enter the model server's address, e.g. `http://192.168.1.20:5000` on the same Wi-Fi network, or an https tunnel URL.
+3. The app reads the latest result from `GET /latest/presence` and `GET /latest/activity`. It does not talk to the ESP32 or Supabase directly.
+
 ---
 
 ## Limitations and Future Work
