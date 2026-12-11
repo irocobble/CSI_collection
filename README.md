@@ -36,11 +36,11 @@ A Wi-Fi router sends signals continuously. The ESP32-S3 acts as the receiver and
 * **Multipath Propagation:** Wi-Fi signals reflect off walls, furniture, and people, arriving at the receiver via multiple paths. CSI captures all these reflections simultaneously, making it sensitive to human movement.
 * **LOS / NLOS (Line-of-Sight / Non-Line-of-Sight):** LOS means a direct path between transmitter and receiver. NLOS means an obstruction blocks the path. Our system works reliably in both conditions.
 * **STFT (Short-Time Fourier Transform):** A mathematical tool that converts a 1D signal into a 2D time-frequency image called a spectrogram.
-* **Spectrogram:** A grayscale image (52 × 400 pixels in our system) where each column is a snapshot in time and each row is one of the 52 subcarriers. Pixel intensity represents signal amplitude.
+* **Spectrogram:** A grayscale image (52 × 400 pixels in our system) where each column is a snapshot in time and each row is one of the 52 subcarriers. Pixel intensity represents signal amplitude. Note: the current pipeline plots raw subcarrier amplitudes over time; it does not apply an STFT.
 * **EfficientNetV2:** A state-of-the-art Convolutional Neural Network (CNN) modified to accept single-channel grayscale spectrograms and retrained on our CSI dataset.
 * **FreeRTOS:** A real-time operating system for microcontrollers that lets the ESP32 run tasks concurrently (capturing CSI and sending data over UART) safely.
 * **CRC-16/CCITT:** A checksum algorithm that detects transmission errors to ensure clean data enters the pipeline.
-* **Hampel Filter:** A statistical outlier-removal filter that replaces sudden noise spikes in the CSI data before transmission.
+* **Hampel Filter:** A statistical outlier-removal filter that replaces sudden noise spikes in the CSI data before transmission. In the current firmware it runs across the 52 subcarriers of each packet (window 7), not along time.
 * **WeightedRandomSampler:** A PyTorch training utility that ensures the model sees each activity class equally often during training to prevent bias.
 * **Supabase:** An open-source database used to log every inference result and store spectrogram images.
 
@@ -163,7 +163,7 @@ Common configurations for this project:
 
 ### How the Firmware Works
 The firmware runs two concurrent FreeRTOS tasks:
-1.  **CSI callback:** Fires on every received Wi-Fi packet. Extracts the amplitude of 52 subcarriers, applies a Hampel filter to remove spike outliers, and writes the cleaned sample into a shared frame buffer protected by a FreeRTOS mutex.
+1.  **CSI callback:** Fires on every received Wi-Fi packet. Extracts the amplitude of 52 subcarriers (computed as `|I| + |Q|` and clipped to 0–255), applies a Hampel filter across those subcarriers to remove spike outliers, and writes the cleaned sample into a shared frame buffer protected by a FreeRTOS mutex.
 2.  **UART TX task:** Once 400 samples accumulate (forming a 52×400 frame), it wraps the payload, computes a CRC-16/CCITT checksum, and transmits at 921,600 baud.
 
 ---
@@ -175,7 +175,7 @@ The firmware runs two concurrent FreeRTOS tasks:
 
 * **Serial Ingestion:** A `FrameReader` class maintains a buffer and scans for frames, validating the CRC-16 checksum to ensure clean data.
 * **Multi-device Auto-detection:** A background thread scans COM ports to automatically detect active ESP32 units. On the custom board this discovers both on-board receivers as separate ports.
-* **Image Construction:** The ESP-32 provides CSI data as a matrix. We convert this 52×400 matrix (200 samples in X-axis and 52 amplitude values in Y-axis) into a 52*400 image. The black and white density represents the amplitude change.
+* **Image Construction:** The ESP-32 provides CSI data as a matrix. We convert this 52×400 matrix (400 packets on the X-axis and 52 subcarrier amplitudes on the Y-axis) into a 52×400 image. Each image is min-max normalised on its own to 0–255, so brightness shows relative change within that frame, not absolute amplitude.
 * **Asynchronous Inference & Re-inference:** Python handles real-time inference via an API without blocking the serial reader and includes a GUI for manual re-inference on previously captured frames.
 
 ---
@@ -210,7 +210,7 @@ A custom dataset was collected using the four ESP32-S3 units in real indoor envi
 ---
 
 ## System Integration
-* **Flask REST API:** Inference results are served via a Flask REST endpoint.
+* **REST API (FastAPI):** Inference results are served by the model server's FastAPI endpoints (`POST /predict/presence`, `POST /predict/activity`, `GET /latest/presence`, `GET /latest/activity`).
 * **Real-time Web Dashboard:** Displays current activity label and confidence score.
 * **Flutter Mobile App:** Cross-platform mobile application mirroring the dashboard.
 * **Supabase Cloud Logging:** Every inference result and image is asynchronously inserted into a Supabase Postgres table and storage bucket.
@@ -220,6 +220,12 @@ A custom dataset was collected using the four ESP32-S3 units in real indoor envi
 ## Limitations and Future Work
 
 **Current limitations:** The CNN treats the spectrogram as a static image without explicitly modeling temporal sequences. Performance varies between LOS and NLOS environments when trained exclusively on one. The dataset size is relatively small, and inference currently requires a dedicated PC with a GPU. The custom board's two receivers are amplitude-only and cannot be combined coherently (see Known Design Limitations above).
+
+**Signal-pipeline notes (worth checking before the next data collection):**
+
+* **Packet rate is not fixed.** The receiver uses whatever packets the router sends (the firmware log says "ping this device now"), so 400 packets are not a fixed 4 s. The ESP32 CSI examples ping the router at 100 Hz for a steady rate (`espressif/esp-csi`, `csi_recv_router`).
+* **Subcarrier selection.** ESP-IDF documents the 20 MHz LLTF buffer order as `0~31, -32~-1` (Wi-Fi vendor features, CSI section). In that order, buffer indices 6–31 and 33–58 include 10 guard (null) subcarriers and miss ±1…±5; the data subcarriers would be indices 1–26 and 38–63. This holds if the router runs at 20 MHz. A quick check: the current images should show a flat band of about 10 rows.
+* Changing either of these changes the data, so the models would need retraining.
 
 # Future Work & System Architectures
 
