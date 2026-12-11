@@ -1,0 +1,10 @@
+# Capture pipeline (import.py). Versions not pinned: pin to what your machine runs.
+pyserial
+numpy
+opencv-python
+requests
+python-dotenv
+# Optional: only needed when SUPABASE_URL and SUPABASE_ANON_KEY are set.
+supabase
+# Tests
+pytest
