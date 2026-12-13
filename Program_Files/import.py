@@ -10,12 +10,7 @@ import requests
 import logging
 
 from pathlib import Path
-from supabase import create_client
-from dotenv import load_dotenv
 from concurrent.futures import ThreadPoolExecutor
-
-# Global thread pool for offloading network API calls so serial reader isn't blocked 
-api_executor = ThreadPoolExecutor(max_workers=8)
 
 
 # ================= LOGGING =================
@@ -29,10 +24,6 @@ logging.basicConfig(
 def get_logger(port):
     return logging.getLogger(port)
 
-
-# ================= LOAD ENV =================
-
-load_dotenv()
 
 
 # ================= SETTINGS =================
@@ -53,21 +44,50 @@ FULL_FRAME_SIZE = HEADER_SIZE + FRAME_SIZE + FOOTER_SIZE
 MAX_SYNC_BYTES  = 16384   # bail out if we can't find a start marker in this many bytes
 SERIAL_TIMEOUT  = 2.0     # seconds
 
-BASE_OUTPUT_FOLDER = r"C:\Users\majum\Downloads\ESP_pro\output"
+# Cloud logging runs on its own pool so a slow Supabase never delays inference.
+upload_executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="supabase")
 
-SUPABASE_URL      = os.getenv("SUPABASE_URL", "").strip()
-SUPABASE_ANON_KEY = os.getenv("SUPABASE_ANON_KEY", "").strip()
-BUCKET_NAME       = os.getenv("BUCKET_NAME", "csi-images").strip()
-TABLE_NAME        = os.getenv("TABLE_NAME", "csi_predictions").strip()
-ACTIVITY_API_URL  = os.getenv("ACTIVITY_API_URL", "").strip()
-PRESENCE_API_URL  = os.getenv("PRESENCE_API_URL", "").strip()
+# Filled by load_config() at startup (nothing is read or connected on import).
+BASE_OUTPUT_FOLDER = ""
+SESSION_ID         = ""
+BUCKET_NAME        = "csi-images"
+TABLE_NAME         = "csi_predictions"
+ACTIVITY_API_URL   = ""
+PRESENCE_API_URL   = ""
+supabase           = None   # optional: None = cloud logging off
 
-if not SUPABASE_URL or not SUPABASE_ANON_KEY:
-    raise RuntimeError("Missing Supabase credentials in .env")
-if not ACTIVITY_API_URL or not PRESENCE_API_URL:
-    raise RuntimeError("Missing API URLs in .env")
 
-supabase = create_client(SUPABASE_URL, SUPABASE_ANON_KEY)
+def load_config():
+    """Read .env and settings. Supabase logging is optional: without
+    credentials, frames are still saved and sent to the model."""
+    global BASE_OUTPUT_FOLDER, SESSION_ID, BUCKET_NAME, TABLE_NAME
+    global ACTIVITY_API_URL, PRESENCE_API_URL, supabase
+
+    from dotenv import load_dotenv
+    load_dotenv()
+
+    BASE_OUTPUT_FOLDER = os.getenv(
+        "CSI_OUTPUT_DIR", str(Path(__file__).resolve().parent / "output")
+    ).strip()
+    # One folder per run, so a restart never overwrites earlier frames.
+    SESSION_ID       = time.strftime("%Y%m%d-%H%M%S")
+    BUCKET_NAME      = os.getenv("BUCKET_NAME", "csi-images").strip()
+    TABLE_NAME       = os.getenv("TABLE_NAME", "csi_predictions").strip()
+    ACTIVITY_API_URL = os.getenv("ACTIVITY_API_URL", "").strip()
+    PRESENCE_API_URL = os.getenv("PRESENCE_API_URL", "").strip()
+
+    if not ACTIVITY_API_URL or not PRESENCE_API_URL:
+        raise RuntimeError("Missing ACTIVITY_API_URL / PRESENCE_API_URL in .env")
+
+    url = os.getenv("SUPABASE_URL", "").strip()
+    key = os.getenv("SUPABASE_ANON_KEY", "").strip()
+    if url and key:
+        from supabase import create_client
+        supabase = create_client(url, key)
+    else:
+        supabase = None
+        logging.warning("Supabase credentials not set — cloud logging is OFF; "
+                        "frames are still saved locally and sent to the model.")
 
 
 # ================= CRC-16/CCITT =================
@@ -111,18 +131,85 @@ def save_prediction_row(path: str, activity: dict, presence: dict):
     )
     supabase.table(TABLE_NAME).insert(row).execute()
 
-def background_upload_and_infer(filepath: Path, image_count: int, log: logging.Logger):
-    """Executes network calls in a separate thread to keep the serial monitor fast."""
+
+def frame_to_image(payload: bytes) -> np.ndarray:
+    """52x400 uint8 image from one frame payload (unchanged maths:
+    reshape to (400, 52), transpose, per-frame min-max to 0-255)."""
+    frame_array = np.frombuffer(payload, dtype=np.uint8)
+    csi_matrix  = frame_array.reshape((SAMPLES, SUBCARRIERS)).T  # shape: (52, 400)
+    csi_norm    = cv2.normalize(csi_matrix, None, 0, 255, cv2.NORM_MINMAX)
+    return np.uint8(csi_norm)
+
+
+def frame_filename(session_id: str, com_port: str, seq: int) -> str:
+    """Unique per run and per receiver, e.g. 20261211-101500_COM3_000042."""
+    port_tag = "".join(ch if ch.isalnum() else "-" for ch in com_port).strip("-")
+    return f"{session_id}_{port_tag}_{seq:06d}"
+
+
+def log_to_supabase(filepath: Path, image_count: int, activity_result: dict,
+                    presence_result: dict, log: logging.Logger):
     try:
-        object_path     = upload_image(filepath)
-        activity_result = call_model_api(ACTIVITY_API_URL, filepath)
-        presence_result = call_model_api(PRESENCE_API_URL, filepath)
+        object_path = upload_image(filepath)
         save_prediction_row(object_path, activity_result, presence_result)
-        log.info(f"Frame {image_count} uploaded and predicted successfully")
-    except requests.RequestException as e:
-        log.warning(f"API Model call failed for frame {image_count}: {e} — continuing")
     except Exception as e:
         log.error(f"Supabase Upload or Database error for frame {image_count}! Error details: {repr(e)}")
+
+
+def background_upload_and_infer(filepath: Path, image_count: int, log: logging.Logger,
+                                submit_upload=None):
+    """Model first (the live result must not depend on the cloud). The optional
+    Supabase log is handed to its own pool, so it never delays the next frame."""
+    try:
+        activity_result = call_model_api(ACTIVITY_API_URL, filepath)
+        presence_result = call_model_api(PRESENCE_API_URL, filepath)
+        log.info(f"Frame {image_count} predicted successfully")
+    except requests.RequestException as e:
+        log.warning(f"API Model call failed for frame {image_count}: {e} — continuing")
+        return
+
+    if supabase is None:
+        return
+    submit = submit_upload or upload_executor.submit
+    submit(log_to_supabase, filepath, image_count, activity_result, presence_result, log)
+
+
+class LatestFrameSender:
+    """Sends frames to the model one at a time, in order, per port. If the
+    model is still busy when new frames arrive, only the NEWEST waiting frame
+    is kept (older waiting frames are skipped and logged): the live result
+    stays current and the backlog can never grow."""
+
+    def __init__(self, executor, process, log: logging.Logger):
+        self._executor = executor
+        self._process  = process
+        self._log      = log
+        self._lock     = threading.Lock()
+        self._busy     = False
+        self._waiting  = None   # (filepath, seq) or None
+
+    def offer(self, filepath: Path, seq: int):
+        with self._lock:
+            if self._busy:
+                if self._waiting is not None:
+                    self._log.warning(f"Model busy — frame {self._waiting[1]} saved but not sent (newer frame waiting)")
+                self._waiting = (filepath, seq)
+                return
+            self._busy = True
+        self._executor.submit(self._run, filepath, seq)
+
+    def _run(self, filepath: Path, seq: int):
+        while True:
+            try:
+                self._process(filepath, seq)
+            except Exception as e:   # never let one frame stop the sender
+                self._log.error(f"Frame {seq} processing failed: {e!r}")
+            with self._lock:
+                if self._waiting is None:
+                    self._busy = False
+                    return
+                filepath, seq = self._waiting
+                self._waiting = None
 
 
 # ================= FRAME READER =================
@@ -155,6 +242,14 @@ class FrameReader:
 
     def _sync_to_start(self) -> bool:
         """Scan forward until we find b'START' using fast chunk matching."""
+        # A frame may already be buffered from the previous read; look there
+        # before blocking on the port.
+        idx = self._buffer.find(FRAME_START)
+        if idx != -1:
+            self._print_logs(self._buffer[:idx])
+            self._buffer = self._buffer[idx:]
+            return True
+
         scanned = 0
         while scanned < MAX_SYNC_BYTES:
             in_waiting = max(self.ser.in_waiting, 4096)
@@ -277,15 +372,18 @@ def find_active_ports() -> list[str]:
 
 # ================= CSI LISTENER =================
 
-# Global state to serialize filenames consistently across any number of streaming ESP32 boards
-global_image_counter = 1
-image_counter_lock = threading.Lock()
-
 def collect_csi(com_port: str):
     log = get_logger(com_port)
 
-    output_folder = Path(BASE_OUTPUT_FOLDER)
+    output_folder = Path(BASE_OUTPUT_FOLDER) / SESSION_ID
     output_folder.mkdir(parents=True, exist_ok=True)
+
+    # One worker per port keeps this port's frames in order; if the model is
+    # slow, only the newest waiting frame is kept.
+    api_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f"api-{com_port}")
+    sender       = LatestFrameSender(
+        api_executor, lambda fp, n: background_upload_and_infer(fp, n, log), log)
+    seq          = 0
 
     log.info("Opening serial connection...")
 
@@ -334,29 +432,20 @@ def collect_csi(com_port: str):
 
             error_count = 0  # reset on success
 
-            # --- Build CSI matrix ---
-            frame_array = np.frombuffer(payload, dtype=np.uint8)
-            csi_matrix  = frame_array.reshape((SAMPLES, SUBCARRIERS)).T  # shape: (52, 400)
+            # --- Build CSI image (same maths as before) ---
+            csi_img = frame_to_image(payload)
 
-            # Normalize to 0-255 for PNG encoding
-            csi_norm = cv2.normalize(csi_matrix, None, 0, 255, cv2.NORM_MINMAX)
-            csi_img  = np.uint8(csi_norm)
-
-            # --- Save image ---
-            # Extract a unified global ID safely across threads
-            global global_image_counter
-            with image_counter_lock:
-                current_id = global_image_counter
-                global_image_counter += 1
-
-            filename = f"{current_id}.png"
-            filepath = output_folder / filename
+            # --- Save image + raw frame (raw .npy allows reprocessing later) ---
+            seq += 1
+            name     = frame_filename(SESSION_ID, com_port, seq)
+            filepath = output_folder / f"{name}.png"
             cv2.imwrite(str(filepath), csi_img)
-            log.info(f"Saved {filename}")
+            np.save(output_folder / f"{name}.npy",
+                    np.frombuffer(payload, dtype=np.uint8).reshape((SAMPLES, SUBCARRIERS)).T)
+            log.info(f"Saved {filepath.name}")
 
-            # --- Upload & infer in Background ---
-            # Dispatch to ThreadPool instead of blocking the reader loop
-            api_executor.submit(background_upload_and_infer, filepath, current_id, log)
+            # --- Infer (+ optional upload) in the background ---
+            sender.offer(filepath, seq)
 
         except serial.SerialException as e:
             log.error(f"Serial exception: {e} — attempting reconnect")
@@ -378,6 +467,9 @@ def collect_csi(com_port: str):
 # ================= ENTRY POINT =================
 
 if __name__ == "__main__":
+
+    load_config()
+    logging.info(f"Session {SESSION_ID}: saving to {Path(BASE_OUTPUT_FOLDER) / SESSION_ID}")
 
     ESP_PORTS = find_active_ports()
 
